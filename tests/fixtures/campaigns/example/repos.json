@@ -1,0 +1,42 @@
+{
+  "_meta": {
+    "purpose": "Synthetic campaign used by the test suite. Exercises the engine without carrying any real organisation's data."
+  },
+  "repos": {
+    "widget-simple-baseline": {
+      "family": "simple",
+      "benchmark": "Widget Benchmark v1.2.3",
+      "benchmark_date": "01-02-2024",
+      "files": ["license", "notice", "readme", "inspec"],
+      "needs_review": false,
+      "notes": "Plain single-paragraph claim."
+    },
+    "widget-headed-baseline": {
+      "family": "with_heading",
+      "benchmark": "Widget Benchmark v2.0.0",
+      "benchmark_date": "",
+      "files": ["license", "notice", "readme", "inspec"],
+      "needs_review": false,
+      "notes": "Claim plus a heading that must be retitled."
+    },
+    "widget-unconfirmed-baseline": {
+      "family": "simple",
+      "benchmark": "Widget Benchmark (version unconfirmed)",
+      "benchmark_date": "",
+      "files": ["readme"],
+      "needs_review": true,
+      "notes": "Exercises the needs_review refusal gate."
+    },
+    "widget-notice-only": {
+      "family": null,
+      "benchmark": "Widget Benchmark v1.2.3",
+      "benchmark_date": "",
+      "files": ["notice"],
+      "needs_review": false,
+      "notes": "No README claim to patch; exercises the null-family skip."
+    }
+  },
+  "excluded": {
+    "widget-unrelated-repo": "Carries no Widget Benchmark claim, so there is nothing to soften here."
+  }
+}
