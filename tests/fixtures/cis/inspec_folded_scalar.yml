@@ -1,0 +1,10 @@
+name: cis-oracle-cloud-infrastructure-foundations-benchmark-v3.0.0
+title: CIS Oracle Cloud Infrastructure Foundations Benchmark v3.0.0
+maintainer: MITRE SAF Team
+copyright: MITRE
+copyright_email: saf@groups.mitre.org
+license: Apache-2.0
+summary: InSpec profile aligned to CIS Benchmark Guidance for CIS Oracle Cloud
+  Infrastructure Foundations Benchmark v3.0.0
+description: null
+version: 3.0.1

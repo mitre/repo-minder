@@ -1,0 +1,8 @@
+name: example-cis-baseline
+title: example-cis-baseline
+maintainer: MITRE SAF Team
+license: Apache-2.0
+summary: |
+  InSpec Validation Profile for the CIS Example Benchmark
+  spanning two lines as a literal block scalar.
+version: 1.0.0

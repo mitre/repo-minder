@@ -1,0 +1,236 @@
+{
+  "_meta": {
+    "purpose": "Per-repo data driving the CIS claim-softening campaign. The benchmark designation is reviewed data, NOT derived by regex from the existing README text, because the designation appears in ~8 different positions and formats across the fleet and several of the current claims are wrong or garbled.",
+    "families": {
+      "a": "Single 'InSpec profile to validate ... against CIS ...' claim paragraph.",
+      "a_plus": "Family A, plus an 'Automated Compliance Validation Profile' H2 and an 'automates the validation of' sentence.",
+      "b": "Newer SAF README template; claim spread across the opening block and (oci only) an ATO-decision sentence.",
+      "overlay_sample": "Describes what the baseline profile does rather than itself."
+    },
+    "files": "Which managed files this repo needs touched. Omitting a type means there is nothing to change there.",
+    "needs_review": "true = the benchmark designation below is inferred and MUST be confirmed by a human before any non-dry-run use.",
+    "excluded": "Repos deliberately out of scope, with the reason. Kept here so the list is auditable rather than silently short."
+  },
+
+  "repos": {
+    "aws-foundations-cis-baseline": {
+      "family": "a",
+      "benchmark": "CIS Amazon Web Services Foundations Benchmark Version 2.0.0",
+      "benchmark_date": "06-28-2023",
+      "files": ["license", "notice", "readme", "inspec"],
+      "needs_review": false,
+      "notes": "The repo the approved sentence was written against. Reference implementation."
+    },
+    "apache-tomcat-7-cis-baseline": {
+      "family": "a",
+      "benchmark": "CIS Apache Tomcat 7 Benchmark",
+      "benchmark_date": "",
+      "files": ["license", "notice", "readme", "inspec"],
+      "needs_review": true,
+      "notes": "No benchmark version in README, inspec.yml, or the SAF site. Repo is marked (WIP)(ALPHA)."
+    },
+    "apache-tomcat-8-cis-baseline": {
+      "family": "a",
+      "benchmark": "CIS Apache Tomcat 8 Benchmark",
+      "benchmark_date": "",
+      "files": ["license", "notice", "readme", "inspec"],
+      "needs_review": true,
+      "notes": "No version in README/inspec.yml. The sibling chef-cis-tomcat-hardening repo cites v1.0.1."
+    },
+    "aws-rds-infrastructure-cis-baseline": {
+      "family": "a",
+      "benchmark": "CIS Amazon Web Services Three-tier Web Architecture Benchmark v1.0.0",
+      "benchmark_date": "",
+      "files": ["license", "notice", "readme", "inspec"],
+      "needs_review": true,
+      "notes": "Current README says 'V1.0.0'; confirm capitalization and that this benchmark still exists under this name."
+    },
+    "aws-rds-microsoft-sql-server-2017-cis-baseline": {
+      "family": "a",
+      "benchmark": "CIS Microsoft SQL Server 2017 Benchmark v1.2.0",
+      "benchmark_date": "",
+      "files": ["license", "notice", "readme", "inspec"],
+      "needs_review": false,
+      "notes": ""
+    },
+    "aws-rds-oracle-mysql-ee-5.7-cis-baseline": {
+      "family": "a",
+      "benchmark": "CIS Oracle MySQL Enterprise Edition 5.7 Benchmark",
+      "benchmark_date": "",
+      "files": ["license", "notice", "readme", "inspec"],
+      "needs_review": true,
+      "notes": "Existing README claim is wrong: it names 'aws-rds-infrastructure-cis-baseline' as the target. Designation below is inferred."
+    },
+    "canonical-ubuntu-18.04-lts-server-cis-baseline": {
+      "family": "a",
+      "benchmark": "CIS Ubuntu Linux 18.04 LTS Benchmark v2.0.1",
+      "benchmark_date": "",
+      "files": ["license", "notice", "readme", "inspec"],
+      "needs_review": false,
+      "notes": ""
+    },
+    "docker-ce-cis-baseline": {
+      "family": "a",
+      "benchmark": "CIS Docker Community Edition Benchmark v1.1.0",
+      "benchmark_date": "",
+      "files": ["license", "notice", "readme", "inspec"],
+      "needs_review": false,
+      "notes": ""
+    },
+    "eks-cis-cluster-baseline": {
+      "family": "a",
+      "benchmark": "CIS Amazon Elastic Kubernetes Service (EKS) Benchmark v1.0.1",
+      "benchmark_date": "",
+      "files": ["license", "notice", "readme", "inspec"],
+      "needs_review": true,
+      "notes": "README currently claims 'version 1.0.1 and 1.3.0*'. Decide whether to cite both versions."
+    },
+    "eks-cis-node-baseline": {
+      "family": "a",
+      "benchmark": "CIS Amazon Elastic Kubernetes Service (EKS) Benchmark v1.0.1",
+      "benchmark_date": "",
+      "files": ["license", "notice", "readme", "inspec"],
+      "needs_review": false,
+      "notes": "inspec.yml summary also notes it covers only the SSH-requiring node tests; that qualifier is lost if the summary is replaced wholesale."
+    },
+    "kubernetes-cis-baseline": {
+      "family": "a",
+      "benchmark": "CIS Kubernetes Benchmark v1.1.0",
+      "benchmark_date": "",
+      "files": ["license", "notice", "readme", "inspec"],
+      "needs_review": true,
+      "notes": "CONFLICT: repo ships CIS_Kubernetes_Benchmark_v1.1.0.pdf, the SAF site records 1.6.0, the README gives no version. Also: inspec.yml still credits Schuberg Philis B.V. / Kristian Vlaardingerbroek as maintainer while carrying MITRE's LICENSE."
+    },
+    "microsoft-azure-cis-foundations-baseline": {
+      "family": "a",
+      "benchmark": "CIS Microsoft Azure Foundations Benchmark",
+      "benchmark_date": "",
+      "files": ["license", "notice", "readme", "inspec"],
+      "needs_review": true,
+      "notes": "Existing claim is truncated mid-sentence ('against CIS' Microsoft Azure'). Repo is (WIP) and overlaps azure-foundations-cis-baseline; confirm it is not superseded before editing."
+    },
+    "microsoft-sql-server-2017-cis-baseline": {
+      "family": "a",
+      "benchmark": "CIS Microsoft SQL Server 2017 Benchmark v1.2.0",
+      "benchmark_date": "",
+      "files": ["license", "notice", "readme", "inspec"],
+      "needs_review": false,
+      "notes": "README H1 is literally '# Work In Progress'."
+    },
+    "oracle-mysql-ee-5.7-cis-baseline": {
+      "family": "a",
+      "benchmark": "CIS Oracle MySQL Enterprise Edition 5.7 Benchmark",
+      "benchmark_date": "",
+      "files": ["license", "notice", "readme", "inspec"],
+      "needs_review": true,
+      "notes": "No version in README or inspec.yml; the sample overlay cites '1.0.0'."
+    },
+    "centos-7-cdc-sbc-baseline": {
+      "family": "a",
+      "benchmark": "CIS CentOS Linux 7 Benchmark v1.0.0",
+      "benchmark_date": "",
+      "files": ["license", "notice", "readme", "inspec"],
+      "needs_review": true,
+      "notes": "Found only by README link search -- repo name contains no 'cis'. Current claim says 'CentOS 7 v1.0.0'. Legacy LICENSE variant."
+    },
+    "cms-ars-5.0-eks-cis-cluster-overlay": {
+      "family": "a",
+      "benchmark": "CIS Amazon Elastic Kubernetes Service (EKS) Benchmark v1.0.1",
+      "benchmark_date": "",
+      "files": ["license", "notice", "readme", "inspec"],
+      "needs_review": false,
+      "notes": "Fork. In scope per user: forked from a GitHub org the team was working for at the time."
+    },
+    "cms-ars-5.0-aws-rds-oracle-19c-cis-overlay": {
+      "family": "a",
+      "benchmark": "CIS Oracle Database 19c Benchmark v1.0.0",
+      "benchmark_date": "",
+      "files": ["license", "notice", "readme", "inspec"],
+      "needs_review": false,
+      "notes": "Fork. Uses the 'InSpec profile overlay to validate' wording."
+    },
+    "cms-ars-5.0-oracle-19c-cis-overlay": {
+      "family": "a",
+      "benchmark": "CIS Oracle Database 19c Benchmark v1.0.0",
+      "benchmark_date": "",
+      "files": ["license", "notice", "readme", "inspec"],
+      "needs_review": false,
+      "notes": "Fork. Uses the 'InSpec profile overlay to validate' wording."
+    },
+    "oracle-database-19c-cis-baseline": {
+      "family": "a_plus",
+      "benchmark": "CIS Oracle Database 19c Benchmark v1.0.0",
+      "benchmark_date": "",
+      "files": ["license", "notice", "readme", "inspec"],
+      "needs_review": false,
+      "notes": "H2 reads 'Oracle 19c CIS Automated Compliance Validation Profile'."
+    },
+    "aws-rds-oracle-database-19c-cis-baseline": {
+      "family": "a_plus",
+      "benchmark": "CIS Oracle Database 19c Benchmark v1.0.0",
+      "benchmark_date": "",
+      "files": ["license", "notice", "readme", "inspec"],
+      "needs_review": false,
+      "notes": "Repo description is literally 'work in progress'."
+    },
+    "azure-foundations-cis-baseline": {
+      "family": "b",
+      "benchmark": "CIS Microsoft Azure Foundations Benchmark v3.0.0",
+      "benchmark_date": "2024-09-05",
+      "files": ["license", "notice", "readme", "inspec"],
+      "needs_review": false,
+      "notes": "No ATO sentence, so the readme_b_ato rule is a no-op here."
+    },
+    "microsoft-365-foundations-cis-baseline": {
+      "family": "b",
+      "benchmark": "CIS Microsoft 365 Foundations Benchmark v3.1.0",
+      "benchmark_date": "2024-04-29",
+      "files": ["license", "notice", "readme", "inspec"],
+      "needs_review": false,
+      "notes": "Profile version 3.1.2 vs benchmark version 3.1.0; the benchmark version is the one cited. No ATO sentence."
+    },
+    "oci-foundations-cis-baseline": {
+      "family": "b",
+      "benchmark": "CIS Oracle Cloud Infrastructure Foundations Benchmark v3.0.0",
+      "benchmark_date": "05 Nov 2025",
+      "files": ["license", "notice", "readme", "inspec"],
+      "needs_review": false,
+      "notes": "Worst LICENSE outlier: legacy stub with NO Third-Party Content section at all, so the CIS attribution is entirely absent. Only repo with the ATO sentence and the stray DoD-requirements claim. inspec.yml summary is a multi-line folded YAML scalar."
+    },
+    "sample-oracle-mysql-ee-5.7-cis-overlay": {
+      "family": "overlay_sample",
+      "benchmark": "CIS Oracle MySQL EE 5.7 Benchmark 1.0.0",
+      "benchmark_date": "",
+      "baseline_url": "https://github.com/mitre/oracle-mysql-ee-5.7-cis-baseline",
+      "files": ["license", "notice", "readme"],
+      "needs_review": false,
+      "notes": "inspec.yml summary is the generic 'An InSpec Compliance Profile' and makes no CIS claim, so inspec is omitted. Original text contains the grammar error 'is used validate'."
+    },
+    "cms-ars-5.0-eks-cis-node-overlay": {
+      "family": null,
+      "benchmark": "CIS Amazon Elastic Kubernetes Service (EKS) Benchmark v1.0.1",
+      "benchmark_date": "",
+      "files": ["license", "notice"],
+      "needs_review": false,
+      "notes": "Fork. README is literally 'Work in progress (WIP)' -- no claim to soften -- and the repo has no inspec.yml. LICENSE and NOTICE only."
+    }
+  },
+
+  "excluded": {
+    "canonical-ubuntu-18.04-lts-workstation-cis-baseline": "Named *-cis-baseline but its README claims it validates against DISA's Ubuntu 18.04 STIG, not a CIS Benchmark. Mislabeled repo: needs a human decision (retarget, rename, or archive), not a find/replace.",
+    "o365_example_baseline": "Family B README with the full CIS Microsoft 365 claim, but it is an example/demo repo rather than a published profile. Confirm whether it is in scope.",
+    "cis-kubernetes-benchmark": "Fork of the DevSec/Schuberg Philis profile; upstream-owned text.",
+    "inspec-gcp-cis-benchmark": "Fork of GoogleCloudPlatform; upstream-owned text.",
+    "inspec-gke-cis-benchmark": "Fork of GoogleCloudPlatform; upstream-owned text.",
+    "cis-bench": "Tool, not a profile. Already has a modern LICENSE.md and NOTICE.md.",
+    "cis-cci-mappings": "Mapping data, not a profile. Already has a modern LICENSE.md and NOTICE.md.",
+    "ansible-cis-docker-ce-hardening": "Ansible hardening content, not an InSpec profile. Carries a bare LICENSE (no .md).",
+    "ansible-cis-tomcat-hardening": "Ansible hardening content, not an InSpec profile. Carries a bare LICENSE (no .md).",
+    "chef-cis-docker-ce-hardening": "Chef hardening content, not an InSpec profile.",
+    "chef-cis-tomcat-hardening": "Chef hardening content, not an InSpec profile.",
+    "cis-aws-foundations-hardening": "Terraform hardening content, not an InSpec profile.",
+    "saf-training": "Training material that quotes the claim language; separate decision.",
+    "inspec-student-training": "Training material that quotes the claim language; separate decision.",
+    "inspec_training_courses": "Training material that quotes the claim language; separate decision."
+  }
+}
