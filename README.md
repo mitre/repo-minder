@@ -8,6 +8,8 @@ but designed to work with any GitHub organization and team.
 ## Features
 
 - **Auto-detection**: Identifies CIS, DISA, or plain license templates
+- **Multi-file**: Manages LICENSE and NOTICE from templates; patches README and
+  `inspec.yml` claim text in place via idempotent anchored rules
 - **Batch processing**: Updates 240+ repos efficiently
 - **Fork-aware**: Automatically skips forked repositories
 - **Rate limiting**: Built-in delays to respect GitHub API limits
@@ -324,3 +326,117 @@ compliance baselines.
 - **Jinja2**: Template engine with inheritance (base + child templates)
 - **GitHub CLI**: API access for repository operations
 - **pytest**: 43 comprehensive tests (unit + functional + integration)
+
+## CIS Claim-Softening Campaign
+
+A capability for walking back over-strong "validates against the CIS Benchmark"
+claims across the MITRE CIS InSpec profiles, and for adding the CIS
+non-endorsement and AI-assisted-development clauses to each repo's NOTICE.
+
+Four claim surfaces are managed per repo:
+
+| File | Strategy | Why |
+|---|---|---|
+| `LICENSE.md` | whole-file render from `templates/cis.j2` | 20 of 23 repos are already byte-identical, so regeneration also fixes the legacy outliers |
+
+**Templates are not hard-wrapped.** Paragraphs are single lines. Because these
+templates are written wholesale over existing files, wrapping at a width that
+differs even slightly from the deployed one reflows untouched paragraphs and
+buries the real change in cosmetic churn. Tests assert that rendered LICENSE
+and NOTICE output contains no hard-wrapped paragraph.
+
+Unwrapping the LICENSE family is a one-time normalisation: the first run shows
+a whole-file diff, and every run after that shows no LICENSE change. It applies
+to the `disa` and `plain` templates too, so it affects any repo-minder-managed
+repo the next time its LICENSE is standardised — not just the CIS profiles.
+| `NOTICE.md` | whole-file render from `campaigns/cis-claim-language/notice.j2` | 18 repos have none, and the 5 that exist are all mutually different |
+| `README.md` | in-place anchored patch | every README is hand-written and unique; only the claim text may change |
+| `inspec.yml` | in-place `summary:` patch | the summary is published into Heimdall result metadata |
+
+### README families
+
+The fleet's READMEs come in incompatible shapes, so each gets its own anchor set
+(`README_RULE_SETS` in `repo_minder.py`):
+
+- **`a`** — one `InSpec profile to validate ... against CIS ...` paragraph.
+- **`a_plus`** — Family A, plus an *"Automated Compliance Validation Profile"*
+  heading and an *"automates the validation of"* sentence.
+- **`b`** — the newer SAF template, where the claim is spread across the opening
+  block and (in one repo) an ATO-decision sentence.
+- **`overlay_sample`** — describes what the *baseline* profile does.
+
+Every rule is idempotent: `pattern` is tried first so a partially-patched file
+still gets its remaining claim fixed, and `applied_pattern` makes a clean rerun
+a no-op. A rule whose anchor is missing is reported, never silently skipped.
+
+### Per-repo data
+
+`campaigns/cis-claim-language/repos.json` holds the reviewed benchmark designation for each
+repo, plus an audited `excluded` list explaining every repo deliberately left
+out. The designation is reviewed data, **not** parsed out of the existing README:
+it appears in about eight different positions and formats across the fleet, and
+several current claims are wrong or garbled. Entries flagged `needs_review`
+have an inferred designation that must be confirmed by a human first.
+
+### Running a campaign
+
+Everything goes through the one `repo-minder` entry point. `--dry-run`
+previews; without it you get a y/n confirmation before anything is written.
+
+Commands are deliberately on one line each. A `\` continuation picks up a
+trailing space surprisingly easily when pasted into a terminal, and the shell
+then escapes the space instead of the newline — the second line runs as its own
+command and you get `unexpected extra argument ( )`.
+
+```bash
+# Preview one repo, with a full unified diff of every planned change
+uv run python repo_minder.py --campaign cis-claim-language --repo aws-foundations-cis-baseline --dry-run --diff
+
+# Preview the whole fleet
+uv run python repo_minder.py --campaign cis-claim-language --all --dry-run
+
+# Apply to one repo (prompts y/n first)
+uv run python repo_minder.py --campaign cis-claim-language --repo aws-foundations-cis-baseline
+```
+
+Planning and applying run through the same code path, so what you review in
+`--dry-run` is exactly what gets written — there is no separate preview tool
+that could drift from the writer.
+
+**Safety behaviour**
+
+- Without `--dry-run`, every repo is planned and displayed *first*, then a
+  single y/n prompt names the branch, the repos and whether PRs will open.
+  Nothing is written before you answer.
+- In a non-interactive session the prompt cannot be answered, so the run
+  refuses rather than proceeding. Use `--dry-run`, or `--force` to skip the
+  prompt deliberately.
+- Commits never land on a repo's default branch. A branch is created, each
+  changed file is its own commit, and a PR is opened.
+- A repo is refused before any write when a patch rule's anchor was not found
+  or its benchmark designation is still flagged `needs_review`.
+
+`--force` and `--override-refusals` are deliberately **separate**. `--force`
+only skips the confirmation prompt (its pre-existing meaning in this tool);
+`--override-refusals` is what disables the anchor and `needs_review` gates.
+Overloading one flag would let a prompt-skip silently switch off the safety
+gates. Neither permits writing to a default branch.
+
+### Writing another campaign
+
+`plan_file_changes()` takes the LICENSE/NOTICE template names and the patch
+rule sets as arguments, and defaults to `plain` templates with no rules, so it
+makes no assumptions about CIS. A campaign is a descriptor
+(`CIS_CLAIM_LANGUAGE_CAMPAIGN`) holding its directory, table path, template
+names, rule sets, branch name, per-file commit messages and PR text — so a
+second campaign is new data, not a change to `RepoMinder`.
+
+**Two meanings of "CIS", kept apart deliberately.** `templates/cis.j2` is a
+*durable template category* (`cis`/`disa`/`plain`) that long predates this
+work and answers "which third-party-content clause does this LICENSE need".
+The campaign's own files live under `campaigns/cis-claim-language/` because
+their wording is tied to one request and may change. Campaign templates load
+under a `campaign/` prefix, so a campaign file can share a name with a durable
+one and even `extend` it — this campaign's `notice.j2` extends
+`templates/notice.j2`. A test asserts `templates/` contains only the durable
+set, so campaign artifacts cannot drift back in.
