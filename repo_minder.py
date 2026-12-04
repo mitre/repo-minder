@@ -2107,9 +2107,21 @@ def run_campaign(
     review = [n for n in plans if entries[n].get("needs_review")]
     if review:
         console.print(
-            f"\n[red]{len(review)} repo(s) have an unconfirmed benchmark designation "
-            f"and will be refused:[/red] {', '.join(review)}"
+            f"\n[red bold]{len(review)} repo(s) flagged needs_review -- these will be "
+            f"refused.[/red bold]\n[dim]The designation below is what would be written "
+            f"into the README, NOTICE and inspec.yml. It is inferred, not confirmed "
+            f"against an authoritative source. Confirm it and set needs_review to false "
+            f"in the campaign's repo table, or pass --override-refusals to proceed "
+            f"anyway.[/dim]"
         )
+        for name in review:
+            entry = entries[name]
+            console.print(f"\n  [bold]{name}[/bold]")
+            console.print(f"    would write: [yellow]{entry.get('benchmark', '')}[/yellow]")
+            if entry.get("benchmark_date"):
+                console.print(f"    dated:       {entry['benchmark_date']}")
+            if entry.get("notes"):
+                console.print(f"    why unsure:  [dim]{entry['notes']}[/dim]")
 
     writable = {
         name: plan
