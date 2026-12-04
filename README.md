@@ -8,6 +8,8 @@ but designed to work with any GitHub organization and team.
 ## Features
 
 - **Auto-detection**: Identifies CIS, DISA, or plain license templates
+- **Multi-file**: Manages LICENSE and NOTICE from templates; patches README and
+  `inspec.yml` claim text in place via idempotent anchored rules
 - **Batch processing**: Updates 240+ repos efficiently
 - **Fork-aware**: Automatically skips forked repositories
 - **Rate limiting**: Built-in delays to respect GitHub API limits
@@ -138,7 +140,10 @@ Used for CIS Benchmark baseline and hardening repositories.
 
 **Third-party section:**
 ```
-CIS Benchmarks. Please visit www.cisecurity.org for full terms of use.
+**CIS Benchmarks.** CIS Benchmarks are published under a Creative Commons
+Attribution-NonCommercial-ShareAlike 4.0 International Public License found
+[here](https://creativecommons.org/licenses/by-nc-sa/4.0/legalcode). Please
+visit www.cisecurity.org for full terms of use.
 ```
 
 ### DISA Template
@@ -324,3 +329,115 @@ compliance baselines.
 - **Jinja2**: Template engine with inheritance (base + child templates)
 - **GitHub CLI**: API access for repository operations
 - **pytest**: 43 comprehensive tests (unit + functional + integration)
+
+## Campaigns
+
+A *campaign* is a repeatable, reviewed edit across a set of repositories,
+covering LICENSE, NOTICE, README and `inspec.yml`.
+
+**A campaign is data, not code.** The text to write, the repos to write it to,
+and the decisions behind both live in a campaign directory *outside* this tool.
+That keeps repo-minder reusable by any organisation, and keeps one
+organisation's business decisions out of a public, general-purpose repository.
+`/campaigns/` is gitignored for exactly this reason.
+
+### Campaign layout
+
+```
+<campaign-dir>/
+  campaign.json    # rules, replacement text, vars, branch, commit messages, PR text
+  notice.j2        # the campaign's NOTICE template; may extend templates/notice.j2
+  repos.json       # the repos to act on, and why others are excluded
+```
+
+`campaign.json` declares its patch rules as data:
+
+```json
+{
+  "name": "example-campaign",
+  "repos": "repos.json",
+  "license_template": "plain",
+  "notice_template": "notice.j2",
+  "branch": "chore/example-campaign",
+  "commit_messages": {"readme": "docs(readme): ..."},
+  "vars": {"docs_url": "https://example.test/docs"},
+  "readme_rule_sets": {
+    "simple": [{
+      "name": "readme_claim",
+      "pattern": "^Widget profile that verifies\\b.*?{PARA_END}",
+      "replacement": "Widget profile mapped to [{{ benchmark }}]({{ docs_url }}).",
+      "applied_pattern": "mapped to",
+      "flags": ["MULTILINE", "DOTALL"]
+    }]
+  }
+}
+```
+
+`{PARA_END}` expands to the end-of-paragraph lookahead (blank line, heading, or
+EOF), so campaigns don't hand-copy it and a paragraph match can never swallow
+the section after it. Rules are compiled at load time, so a bad flag or regex
+fails immediately rather than part-way through a run.
+
+`license_template` names a *durable* template category shipped with the tool
+(`cis`/`disa`/`plain`); `notice_template` is the campaign's own file.
+
+### Per-file strategy
+
+| File | Strategy | Why |
+|---|---|---|
+| `LICENSE.md` | whole-file render from a durable template | there is a canonical text to converge on |
+| `NOTICE.md` | whole-file render from the campaign template | many repos have none, and existing ones are mutually inconsistent |
+| `README.md` | in-place anchored patch | every README is hand-written; only the claim text may change |
+| `inspec.yml` | in-place `summary:` patch | the summary is published into result metadata |
+
+Rules are idempotent: the search pattern is tried *before* the already-applied
+pattern, so a partially-edited file still gets its remaining edit, and a clean
+rerun is a no-op. A rule whose anchor is missing is reported, never silently
+skipped.
+
+### Running a campaign
+
+`--campaign` takes a path, or a bare name resolved under
+`REPO_MINDER_CAMPAIGNS_DIR`. Commands are on one line: a backslash
+continuation easily picks up a trailing space when pasted, which makes the
+shell escape the space instead of the newline.
+
+```bash
+# Preview one repo with a full unified diff. Writes nothing.
+uv run python repo_minder.py --campaign ./campaigns/my-campaign --repo some-repo --dry-run --diff
+
+# Preview the whole table
+uv run python repo_minder.py --campaign ./campaigns/my-campaign --all --dry-run
+
+# Apply to one repo (prompts y/n first)
+uv run python repo_minder.py --campaign ./campaigns/my-campaign --repo some-repo
+```
+
+Planning and applying share one code path, so what you review in `--dry-run`
+is exactly what gets written.
+
+**Safety behaviour**
+
+- Without `--dry-run`, every repo is planned and displayed *first*, then a
+  single y/n prompt names the branch, the repos and whether PRs will open.
+  Nothing is written before you answer.
+- A non-interactive session cannot answer the prompt, so the run refuses
+  rather than proceeding. Use `--dry-run`, or `--force` to skip it knowingly.
+- Commits never land on a repo's default branch. A branch is created, each
+  changed file is its own commit, and a PR is opened.
+- A repo is refused before any write when a rule's anchor was not found, or
+  its table entry is flagged `needs_review`.
+
+`--force` and `--override-refusals` are deliberately **separate**. `--force`
+only skips the confirmation prompt (its pre-existing meaning in this tool);
+`--override-refusals` disables the anchor and review gates. Overloading one
+flag would let a prompt-skip silently switch off the safety gates. Neither
+permits writing to a default branch.
+
+### Templates are not hard-wrapped
+
+Rendered LICENSE and NOTICE paragraphs are single lines. These templates are
+written wholesale over existing files, and wrapping at a width that differs
+even slightly from the deployed one reflows untouched paragraphs and buries
+the real change in cosmetic churn. Tests assert that no rendered paragraph is
+hard-wrapped.

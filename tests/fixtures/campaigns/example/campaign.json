@@ -1,0 +1,69 @@
+{
+  "name": "example-campaign",
+  "description": "Synthetic campaign for the test suite. Exercises every engine feature (paragraph rules, heading retitle, optional rules, YAML summary) without carrying any real organisation's text.",
+  "repos": "repos.json",
+  "license_template": "plain",
+  "notice_template": "notice.j2",
+  "branch": "chore/example-campaign",
+  "commit_messages": {
+    "license": "docs(license): example campaign",
+    "notice": "docs(notice): example campaign",
+    "readme": "docs(readme): example campaign",
+    "inspec": "docs(inspec): example campaign"
+  },
+  "pr_title": "docs: example campaign",
+  "pr_body": "Synthetic campaign used by the test suite.",
+  "vars": {
+    "docs_url": "https://example.test/docs",
+    "product_url": "https://example.test/product"
+  },
+  "readme_rule_sets": {
+    "simple": [
+      {
+        "name": "readme_claim",
+        "pattern": "^Widget profile that verifies\\b.*?{PARA_END}",
+        "replacement": "Widget profile with tests mapped to the [{{ benchmark }}]({{ docs_url }}){% if benchmark_date %} - {{ benchmark_date }}{% endif %}. Running it is not a formal assessment; see [Widget Verified]({{ product_url }}).",
+        "applied_pattern": "Running it is not a formal assessment",
+        "flags": ["MULTILINE", "DOTALL"],
+        "description": "Replace the single-paragraph verification claim"
+      }
+    ],
+    "with_heading": [
+      {
+        "name": "readme_claim",
+        "pattern": "^Widget profile that verifies\\b.*?{PARA_END}",
+        "replacement": "Widget profile with tests mapped to the [{{ benchmark }}]({{ docs_url }}). Running it is not a formal assessment; see [Widget Verified]({{ product_url }}).",
+        "applied_pattern": "Running it is not a formal assessment",
+        "flags": ["MULTILINE", "DOTALL"],
+        "description": "Replace the single-paragraph verification claim"
+      },
+      {
+        "name": "readme_heading",
+        "pattern": "^##[ \\t]+.*?Automated[ \\t]+Verification[ \\t]+Profile[ \\t]*$",
+        "replacement": "## {{ benchmark }}",
+        "applied_pattern": "^##[ \\t]+{{ benchmark_re }}[ \\t]*$",
+        "flags": ["MULTILINE"],
+        "description": "Retitle the heading, without eating the blank line below it"
+      },
+      {
+        "name": "readme_optional_note",
+        "pattern": "^This profile guarantees\\b.*?{PARA_END}",
+        "replacement": "This profile reports findings for review.",
+        "applied_pattern": "reports findings for review",
+        "flags": ["MULTILINE", "DOTALL"],
+        "required": false,
+        "description": "Only some repos carry this sentence"
+      }
+    ]
+  },
+  "inspec_rules": [
+    {
+      "name": "inspec_summary",
+      "pattern": "^summary:[ \\t]*(?!['\\\"]?[|>])\\S.*(?:\\n[ \\t]+\\S.*)*$",
+      "replacement": "summary: \"Widget profile with tests mapped to the {{ benchmark }}{% if benchmark_date %} - {{ benchmark_date }}{% endif %}\"",
+      "applied_pattern": "^summary:.*Widget profile with tests mapped to the",
+      "flags": ["MULTILINE"],
+      "description": "Replace the inspec.yml summary claim"
+    }
+  ]
+}

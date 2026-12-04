@@ -62,20 +62,31 @@ class TestJinja2Templates:
         assert "© 2025" in rendered or "Copyright © 2025" in rendered
         assert "Case Number TEST-123" in rendered
 
-    def test_all_rendered_templates_80_char_width(self, jinja_env):
-        """Test that all rendered templates respect 80-char width."""
+    def test_rendered_templates_are_not_hard_wrapped(self, jinja_env):
+        """Paragraphs must be single lines, not wrapped to a fixed width.
+
+        Replaces an earlier 80-char width assertion. Hard-wrapping was dropped
+        deliberately: the templates are rewritten wholesale onto existing
+        files, and wrapping at a width that differs even slightly from the
+        deployed one reflows untouched paragraphs, burying the real change in
+        cosmetic churn. Indented lines are code blocks, and list items are
+        each a single line, so neither is a wrapped paragraph.
+        """
         for template_name in ["cis.j2", "disa.j2", "plain.j2"]:
             template = jinja_env.get_template(template_name)
             rendered = template.render(**TEMPLATE_VARS)
-            lines = rendered.split("\n")
-            long_lines = [
-                i + 1
-                for i, line in enumerate(lines)
-                if len(line) > 80 and not line.strip().startswith("http")
-            ]
-            assert (
-                len(long_lines) == 0
-            ), f"{template_name} template has lines > 80 chars at: {long_lines}"
+
+            for block in rendered.split("\n\n"):
+                block = block.strip("\n")
+                if not block.strip() or block.startswith("    "):
+                    continue  # blank, or an indented code block
+                lines = [ln for ln in block.split("\n") if ln.strip()]
+                if len(lines) <= 1:
+                    continue
+                # Several lines in one block is only legitimate for a list.
+                assert all(
+                    ln.lstrip().startswith(("-", "*", "#")) for ln in lines
+                ), f"{template_name} has a hard-wrapped paragraph:\n{block}"
 
 
 class TestTemplateEquivalence:

@@ -1,0 +1,7 @@
+name: widget-block-baseline
+title: widget-block-baseline
+license: Apache-2.0
+summary: |
+  Widget Verification Profile for the Widget Benchmark
+  written as a literal block scalar.
+version: 1.0.0

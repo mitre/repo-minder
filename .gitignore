@@ -56,3 +56,9 @@ backups/
 .claude/
 CLAUDE.md
 SESSION*.md
+
+# Campaign data is deliberately NOT part of this tool. A campaign holds the
+# text to write, the repos to write it to, and the business decisions behind
+# both -- none of which belong in a public, general-purpose tool. Point
+# --campaign at a directory, or set REPO_MINDER_CAMPAIGNS_DIR.
+/campaigns/

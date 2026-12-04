@@ -21,7 +21,9 @@ Usage:
 
 import json
 import logging
+import re
 import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
@@ -30,7 +32,7 @@ from typing import Dict, List, Optional, Tuple
 
 import questionary
 import typer
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from rich.console import Console
 from rich.logging import RichHandler
@@ -40,7 +42,13 @@ from rich.table import Table
 from typing_extensions import Annotated
 
 try:
-    from jinja2 import Environment, FileSystemLoader, select_autoescape
+    from jinja2 import (
+        ChoiceLoader,
+        Environment,
+        FileSystemLoader,
+        PrefixLoader,
+        select_autoescape,
+    )
 
     HAS_JINJA2 = True
 except ImportError:
@@ -106,13 +114,43 @@ class Settings(BaseSettings):
     org_phone: str = Field(
         default="(703) 983-6000", description="Organization phone number for LICENSE notices"
     )
+    org_short: str = Field(
+        default="MITRE",
+        description="Short organization name, used where approved legal text says 'MITRE' "
+        "rather than 'The MITRE Corporation' (e.g. the AI-assisted disclosure)",
+    )
+
+    cc_license_url: str = Field(
+        default="https://creativecommons.org/licenses/by-nc-sa/4.0/legalcode",
+        description="CC BY-NC-SA 4.0 legal code. Belongs here rather than in a "
+        "campaign because the durable cis LICENSE template cites it directly.",
+    )
+    campaigns_dir: str = Field(
+        default="campaigns",
+        description="Directory searched when --campaign is given a bare name "
+        "rather than a path. Campaign data is deliberately external to this tool.",
+    )
 
     # Behavior Defaults
     skip_archived: bool = Field(default=False, description="Default: skip archived repositories")
     skip_forks: bool = Field(default=True, description="Default: skip forked repositories")
     ai_assisted: bool = Field(
-        default=True, description="Include AI-assisted development disclosure in LICENSE"
+        default=True, description="Include the AI-assisted development disclosure"
     )
+    ai_disclosure_target: str = Field(
+        default="notice",
+        description="Which file carries the AI-assisted disclosure: 'notice', 'license', or "
+        "'both'. Defaults to 'notice', which is where the clause is required; "
+        "keeping it out of LICENSE keeps that file's diff to its own changes.",
+    )
+
+    @field_validator("ai_disclosure_target")
+    @classmethod
+    def _validate_ai_target(cls, v: str) -> str:
+        allowed = {"notice", "license", "both"}
+        if v not in allowed:
+            raise ValueError(f"ai_disclosure_target must be one of {sorted(allowed)}, got {v!r}")
+        return v
 
     # Logging
     log_level: str = Field(
@@ -161,6 +199,37 @@ TEMPLATES_DIR = (
     else SCRIPT_DIR / settings.templates_dir
 )
 
+CAMPAIGNS_DIR = SCRIPT_DIR / "campaigns"
+
+
+def load_repo_table(path: Path) -> Dict:
+    """Load a reviewed per-repo campaign table (repos + excluded).
+
+    The table is campaign data, so the caller names the file; the tool does
+    not assume any particular campaign.
+    """
+    path = Path(path)
+    if not path.exists():
+        raise ValueError(f"Repo table not found: {path}")
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+# Filename variants per managed file type. First match wins; the first entry is
+# also the canonical name a file gets normalized to.
+LICENSE_VARIANTS = [
+    "LICENSE.md",
+    "LICENSE",
+    "LICENSE.txt",
+    "LICENCE.md",
+    "LICENCE",
+    "license.md",
+    "license",
+]
+NOTICE_VARIANTS = ["NOTICE.md", "NOTICE", "NOTICE.txt", "notice.md", "notice"]
+README_VARIANTS = ["README.md", "README", "README.rst", "readme.md"]
+INSPEC_VARIANTS = ["inspec.yml", "inspec.yaml"]
+
 # Template variables (from settings)
 TEMPLATE_VARS = {
     "year": settings.copyright_year,
@@ -171,6 +240,245 @@ TEMPLATE_VARS = {
     "org_phone": settings.org_phone,
     "ai_assisted": settings.ai_assisted,
 }
+
+
+class PatchRule:
+    """A declarative, idempotent in-place edit to part of a file.
+
+    LICENSE and NOTICE can be replaced wholesale from a template, but README
+    and inspec.yml cannot -- every one is hand-written and unique, so only the
+    specific claim text may be touched. A rule locates that text with `pattern`
+    and swaps in `replacement` (a Jinja2 string rendered with the repo's vars).
+
+    `applied_pattern` proves the edit is already in place, so a rerun is a
+    no-op rather than a double-application. Match order matters: `pattern` is
+    tried first, so a partially-patched file still gets its remaining claim
+    fixed instead of being reported as done.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        pattern: str,
+        replacement: str,
+        applied_pattern: Optional[str] = None,
+        flags: int = re.MULTILINE,
+        required: bool = True,
+        description: str = "",
+    ):
+        self.name = name
+        self.pattern = pattern
+        self.replacement = replacement
+        self.applied_pattern = applied_pattern
+        self.flags = flags
+        self.required = required
+        self.description = description
+
+    def __repr__(self) -> str:
+        return f"PatchRule({self.name!r})"
+
+
+class PatchOutcome:
+    """Result of running a rule set over one file's content."""
+
+    def __init__(self, original: str):
+        self.original = original
+        self.content = original
+        self.applied: List[str] = []
+        self.already_applied: List[str] = []
+        self.missing: List[str] = []
+        self.optional_missing: List[str] = []
+
+    @property
+    def changed(self) -> bool:
+        return self.content != self.original
+
+    @property
+    def clean(self) -> bool:
+        """True when every required rule either applied or was already applied."""
+        return not self.missing
+
+    def summary(self) -> str:
+        parts = []
+        if self.applied:
+            parts.append(f"{len(self.applied)} applied")
+        if self.already_applied:
+            parts.append(f"{len(self.already_applied)} already current")
+        if self.missing:
+            parts.append(f"{len(self.missing)} ANCHOR NOT FOUND")
+        if self.optional_missing:
+            parts.append(f"{len(self.optional_missing)} optional n/a")
+        return ", ".join(parts) if parts else "no rules"
+
+
+# Jinja2 environment for rendering short replacement strings. Explicitly not
+# autoescaped: these render into Markdown and YAML, never HTML.
+def _string_env():
+    if not HAS_JINJA2:
+        raise ImportError("Jinja2 is required. Install with: pip install jinja2")
+    return Environment(autoescape=False, keep_trailing_newline=True)  # noqa: S701
+
+
+def apply_patch_rules(content: str, rules: List[PatchRule], render_vars: Dict) -> PatchOutcome:
+    """Apply a rule set to file content, returning the result and per-rule status.
+
+    Pure function over strings -- no network, no disk -- so rules can be tested
+    and previewed against cached repo content before anything is pushed.
+    """
+    env = _string_env()
+    outcome = PatchOutcome(content)
+
+    for rule in rules:
+        regex = re.compile(rule.pattern, rule.flags)
+        match = regex.search(outcome.content)
+
+        if match:
+            replacement = env.from_string(rule.replacement).render(**render_vars)
+            # Substitute the single located occurrence literally; the
+            # replacement is rendered text and must not be re-interpreted for
+            # backreferences like \1 or \g<name>.
+            start, end = match.span()
+            outcome.content = outcome.content[:start] + replacement + outcome.content[end:]
+            outcome.applied.append(rule.name)
+            continue
+
+        if rule.applied_pattern:
+            # applied_pattern is templated too, so it can refer to the rendered
+            # value it should find. `benchmark_re` is the regex-escaped form.
+            applied = env.from_string(rule.applied_pattern).render(**render_vars)
+            if re.search(applied, outcome.content, rule.flags):
+                outcome.already_applied.append(rule.name)
+                continue
+
+        if rule.required:
+            outcome.missing.append(rule.name)
+        else:
+            outcome.optional_missing.append(rule.name)
+
+    return outcome
+
+
+# --- Campaign loading --------------------------------------------------------
+#
+# A campaign is DATA, not code: the text to write, the repos to write it to and
+# the business decisions behind both live in a campaign directory outside this
+# tool. That keeps this module reusable by any organisation and keeps one
+# organisation's decisions out of a public repository.
+
+# Exposed to campaign patterns as {PARA_END}: end of a Markdown paragraph --
+# a blank line, the start of a heading, or end of file. Provided as a macro so
+# campaigns do not hand-copy it, and so a paragraph match can never swallow the
+# section that follows.
+PARA_END = r"(?=\n[ \t]*\n|\n[ \t]*#|\Z)"
+
+_FLAG_NAMES = {
+    "MULTILINE": re.MULTILINE,
+    "DOTALL": re.DOTALL,
+    "IGNORECASE": re.IGNORECASE,
+    "VERBOSE": re.VERBOSE,
+}
+
+CAMPAIGN_MANIFEST = "campaign.json"
+
+
+def _rule_from_dict(data: Dict) -> PatchRule:
+    """Build a PatchRule from its manifest form, validating as we go."""
+    for key in ("name", "pattern", "replacement"):
+        if key not in data:
+            raise ValueError(f"patch rule is missing required key {key!r}: {data}")
+
+    flags = 0
+    for flag_name in data.get("flags", []):
+        if flag_name not in _FLAG_NAMES:
+            raise ValueError(
+                f"rule {data['name']!r}: unknown regex flag {flag_name!r}; "
+                f"expected any of {sorted(_FLAG_NAMES)}"
+            )
+        flags |= _FLAG_NAMES[flag_name]
+
+    pattern = data["pattern"].replace("{PARA_END}", PARA_END)
+    try:
+        re.compile(pattern, flags)
+    except re.error as exc:
+        raise ValueError(f"rule {data['name']!r} has an invalid pattern: {exc}") from exc
+
+    applied = data.get("applied_pattern")
+    if applied:
+        applied = applied.replace("{PARA_END}", PARA_END)
+
+    return PatchRule(
+        name=data["name"],
+        pattern=pattern,
+        replacement=data["replacement"],
+        applied_pattern=applied,
+        flags=flags,
+        required=data.get("required", True),
+        description=data.get("description", ""),
+    )
+
+
+def load_campaign(path: Path) -> Dict:
+    """Load a campaign directory into a descriptor the engine can run.
+
+    `path` is a campaign directory containing campaign.json. Rules arrive as
+    data and are compiled here, so a malformed campaign fails loudly at load
+    time rather than part-way through a run.
+    """
+    path = Path(path)
+    manifest_path = path / CAMPAIGN_MANIFEST if path.is_dir() else path
+    if not manifest_path.exists():
+        raise ValueError(f"No campaign manifest at {manifest_path}")
+
+    with open(manifest_path, encoding="utf-8") as fh:
+        manifest = json.load(fh)
+
+    campaign_dir = manifest_path.parent
+    for key in ("name", "notice_template", "branch", "commit_messages"):
+        if key not in manifest:
+            raise ValueError(f"{manifest_path}: campaign is missing required key {key!r}")
+
+    campaign = dict(manifest)
+    campaign["dir"] = campaign_dir
+    campaign.setdefault("license_template", "plain")
+    campaign.setdefault("vars", {})
+    campaign.setdefault("pr_title", f"docs: {manifest['name']}")
+    campaign.setdefault("pr_body", "")
+
+    # The repo table may be inline, or a sibling file named by the manifest.
+    repos = manifest.get("repos")
+    if isinstance(repos, str):
+        campaign["table"] = campaign_dir / repos
+    elif isinstance(repos, dict):
+        campaign["table"] = None
+        campaign["repo_table"] = repos
+    else:
+        raise ValueError(f"{manifest_path}: 'repos' must be a filename or an inline object")
+
+    campaign["readme_rule_sets"] = {
+        family: [_rule_from_dict(r) for r in rules]
+        for family, rules in manifest.get("readme_rule_sets", {}).items()
+    }
+    campaign["inspec_rules"] = [_rule_from_dict(r) for r in manifest.get("inspec_rules", [])]
+
+    return campaign
+
+
+def resolve_campaign(name_or_path: str, campaigns_dir: Optional[Path] = None) -> Dict:
+    """Resolve --campaign, which may be a path or a name under campaigns_dir."""
+    candidate = Path(name_or_path)
+    if candidate.exists():
+        return load_campaign(candidate)
+
+    base = Path(campaigns_dir) if campaigns_dir else CAMPAIGNS_DIR
+    candidate = base / name_or_path
+    if candidate.exists():
+        return load_campaign(candidate)
+
+    raise ValueError(
+        f"Campaign {name_or_path!r} not found. Looked for a path, and for "
+        f"{candidate}. Point --campaign at a campaign directory, or set "
+        f"REPO_MINDER_CAMPAIGNS_DIR."
+    )
 
 
 class RepoMinder:
@@ -186,6 +494,8 @@ class RepoMinder:
         team=None,
         max_workers=None,
         ai_assisted=None,
+        ai_disclosure_target=None,
+        skip_forks=None,
     ):
         # Use provided values or fall back to global settings
         self.organization = organization or settings.organization
@@ -193,9 +503,15 @@ class RepoMinder:
         self.dry_run = dry_run
         self.skip_templates = skip_templates or []
         self.skip_archived = skip_archived if skip_archived is not None else settings.skip_archived
+        self.skip_forks = skip_forks if skip_forks is not None else settings.skip_forks
         self.delay = delay if delay is not None else settings.delay
         self.max_workers = max_workers if max_workers is not None else settings.max_workers
         self.ai_assisted = ai_assisted if ai_assisted is not None else settings.ai_assisted
+        self.ai_disclosure_target = (
+            ai_disclosure_target
+            if ai_disclosure_target is not None
+            else settings.ai_disclosure_target
+        )
         self.quiet_mode = False  # Suppress per-repo messages in bulk operations
         self.stats = {
             "total": 0,
@@ -221,25 +537,48 @@ class RepoMinder:
             autoescape=select_autoescape(),
             trim_blocks=True,
             lstrip_blocks=True,
+            # Templates end with a newline and the rendered text is committed
+            # verbatim, so keep it rather than writing files with no final
+            # newline.
+            keep_trailing_newline=True,
         )
 
-        # Build template vars with instance-specific ai_assisted value
-        template_vars = {
+        # The AI disclosure is routed to one file, not duplicated across both.
+        target = self.ai_disclosure_target
+        license_ai = self.ai_assisted and target in ("license", "both")
+        notice_ai = self.ai_assisted and target in ("notice", "both")
+
+        base_vars = {
             "year": settings.copyright_year,
             "case_number": settings.case_number,
             "organization": settings.copyright_org,
             "org_office": settings.org_office,
             "org_address": settings.org_address,
             "org_phone": settings.org_phone,
-            "ai_assisted": self.ai_assisted,
+            "org_short": settings.org_short,
+            "cc_license_url": settings.cc_license_url,
         }
+        self.base_vars = base_vars
 
-        # Render each template type
+        # Build template vars with instance-specific ai_assisted value
+        template_vars = {**base_vars, "ai_assisted": license_ai}
+
+        # Render each LICENSE template type
         self.templates = {
             "cis": env.get_template("cis.j2").render(**template_vars),
             "disa": env.get_template("disa.j2").render(**template_vars),
             "plain": env.get_template("plain.j2").render(**template_vars),
         }
+
+        # NOTICE is replaced wholesale like LICENSE: the ones that exist in the
+        # wild are mutually different, so there is no canonical text to patch
+        # into. Only the durable base NOTICE is rendered here; a campaign's own
+        # NOTICE template lives with the campaign and is rendered on demand by
+        # campaign_plan_kwargs(), keyed by campaign name rather than by LICENSE
+        # template category.
+        self.notice_vars = {**base_vars, "ai_assisted": notice_ai}
+        self.notice_base = env.get_template("notice.j2").render(**self.notice_vars)
+        self.notice_templates: Dict[str, str] = {}
 
     def get_saf_repos(self) -> List[str]:
         """Get list of all team repos via gh cli."""
@@ -267,24 +606,18 @@ class RepoMinder:
         logger.info(f"Found {len(repos)} repos in {self.organization}/{self.team} team")
         return repos
 
-    def check_license_file(self, repo_name: str) -> Tuple[Optional[str], Optional[str]]:
-        """Check which LICENSE file exists.
+    def check_file(
+        self, repo_name: str, variants: List[str]
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """Find the first of `variants` that exists in the repo.
+
+        Used for every managed file type (LICENSE, NOTICE, README, inspec.yml)
+        so filename-variant handling lives in one place.
 
         Returns:
-            (file_path, sha) if exists, (None, None) if not
+            (file_path, sha) for the first variant found, else (None, None)
         """
-        # Try common LICENSE file variants
-        license_variants = [
-            "LICENSE.md",
-            "LICENSE",
-            "LICENSE.txt",
-            "LICENCE.md",
-            "LICENCE",
-            "license.md",
-            "license",
-        ]
-
-        for filename in license_variants:
+        for filename in variants:
             result = subprocess.run(
                 [
                     "gh",
@@ -302,8 +635,16 @@ class RepoMinder:
 
         return (None, None)
 
-    def get_license_content(self, repo_name: str, file_path: str) -> str:
-        """Get current LICENSE file content."""
+    def check_license_file(self, repo_name: str) -> Tuple[Optional[str], Optional[str]]:
+        """Check which LICENSE file exists.
+
+        Returns:
+            (file_path, sha) if exists, (None, None) if not
+        """
+        return self.check_file(repo_name, LICENSE_VARIANTS)
+
+    def get_file_content(self, repo_name: str, file_path: str) -> str:
+        """Read and base64-decode any file from the repo's default branch."""
         result = subprocess.run(
             [
                 "gh",
@@ -324,6 +665,97 @@ class RepoMinder:
 
         content_b64 = result.stdout.strip().strip('"')
         return base64.b64decode(content_b64).decode("utf-8")
+
+    def get_license_content(self, repo_name: str, file_path: str) -> str:
+        """Get current LICENSE file content."""
+        return self.get_file_content(repo_name, file_path)
+
+    def put_file(
+        self,
+        repo_name: str,
+        file_path: str,
+        content: str,
+        message: str,
+        branch: str,
+        sha: Optional[str] = None,
+    ) -> bool:
+        """Create or update any file via the GitHub contents API.
+
+        Passing `sha` updates an existing file; omitting it creates a new one.
+        """
+        if self.dry_run:
+            if not self.quiet_mode:
+                verb = "update" if sha else "create"
+                console.print(f"  [yellow][DRY RUN] Would {verb} {file_path}[/yellow]")
+            return True
+
+        import base64
+
+        content_b64 = base64.b64encode(content.encode("utf-8")).decode("utf-8")
+
+        cmd = [
+            "gh",
+            "api",
+            f"repos/{self.organization}/{repo_name}/contents/{file_path}",
+            "-X",
+            "PUT",
+            "-F",
+            f"message={message}",
+            "-F",
+            f"content={content_b64}",
+            "-F",
+            f"branch={branch}",
+        ]
+        if sha:
+            cmd.extend(["-F", f"sha={sha}"])
+
+        result = subprocess.run(cmd, capture_output=True, text=True)
+
+        if result.returncode != 0:
+            console.print(f"  [red]❌ Failed to write {file_path}: {result.stderr}[/red]")
+            return False
+
+        return True
+
+    def delete_file(self, repo_name: str, file_path: str, message: str, branch: str) -> bool:
+        """Delete any file via the GitHub contents API."""
+        if self.dry_run:
+            if not self.quiet_mode:
+                console.print(f"  [yellow][DRY RUN] Would delete {file_path}[/yellow]")
+            return True
+
+        result = subprocess.run(
+            [
+                "gh",
+                "api",
+                f"repos/{self.organization}/{repo_name}/contents/{file_path}",
+                "--jq",
+                ".sha",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0:
+            return False  # File doesn't exist
+
+        sha = result.stdout.strip().strip('"')
+        result = subprocess.run(
+            [
+                "gh",
+                "api",
+                f"repos/{self.organization}/{repo_name}/contents/{file_path}",
+                "-X",
+                "DELETE",
+                "-F",
+                f"message={message}",
+                "-F",
+                f"sha={sha}",
+                "-F",
+                f"branch={branch}",
+            ],
+            capture_output=True,
+        )
+        return result.returncode == 0
 
     def is_cis_baseline_repo(self, repo_name: str) -> bool:
         """Check if repo is an actual CIS baseline/hardening implementation."""
@@ -442,28 +874,13 @@ class RepoMinder:
                 )
             return True
 
-        # Base64 encode content for GitHub API
-        import base64
-
-        content_b64 = base64.b64encode(template.encode("utf-8")).decode("utf-8")
-
-        cmd = [
-            "gh",
-            "api",
-            f"repos/{self.organization}/{repo_name}/contents/LICENSE.md",
-            "-X",
-            "PUT",
-            "-F",
-            "message=docs: add LICENSE.md [skip ci]",
-            "-F",
-            f"content={content_b64}",
-            "-F",
-            f"branch={branch}",
-        ]
-
-        result = subprocess.run(cmd, capture_output=True, text=True)
-
-        return result.returncode == 0
+        return self.put_file(
+            repo_name,
+            "LICENSE.md",
+            template,
+            "docs: add LICENSE.md [skip ci]",
+            branch,
+        )
 
     def update_license(
         self, repo_name: str, template_type: str, old_file: str, sha: str, branch: str
@@ -478,48 +895,25 @@ class RepoMinder:
                 )
             return True
 
-        # Base64 encode content for GitHub API
-        import base64
-
-        content_b64 = base64.b64encode(template.encode("utf-8")).decode("utf-8")
-
         if old_file == "LICENSE.md":
-            # Update existing LICENSE.md
-            cmd = [
-                "gh",
-                "api",
-                f"repos/{self.organization}/{repo_name}/contents/LICENSE.md",
-                "-X",
-                "PUT",
-                "-F",
-                "message=docs: clean up LICENSE.md formatting [skip ci]",
-                "-F",
-                f"content={content_b64}",
-                "-F",
-                f"sha={sha}",
-                "-F",
-                f"branch={branch}",
-            ]
+            success = self.put_file(
+                repo_name,
+                "LICENSE.md",
+                template,
+                "docs: clean up LICENSE.md formatting [skip ci]",
+                branch,
+                sha=sha,
+            )
         else:
-            # Create new LICENSE.md
-            cmd = [
-                "gh",
-                "api",
-                f"repos/{self.organization}/{repo_name}/contents/LICENSE.md",
-                "-X",
-                "PUT",
-                "-F",
-                "message=docs: add LICENSE.md [skip ci]",
-                "-F",
-                f"content={content_b64}",
-                "-F",
-                f"branch={branch}",
-            ]
+            success = self.put_file(
+                repo_name,
+                "LICENSE.md",
+                template,
+                "docs: add LICENSE.md [skip ci]",
+                branch,
+            )
 
-        result = subprocess.run(cmd, capture_output=True, text=True)
-
-        if result.returncode != 0:
-            console.print(f"  [red]❌ Failed to create LICENSE.md: {result.stderr}[/red]")
+        if not success:
             return False
 
         # Delete old LICENSE if it existed
@@ -530,43 +924,409 @@ class RepoMinder:
 
     def delete_old_license(self, repo_name: str, branch: str):
         """Delete old LICENSE file (no .md extension)."""
-        if self.dry_run:
-            if not self.quiet_mode:
-                console.print("  [yellow][DRY RUN] Would delete old LICENSE file[/yellow]")
-            return
+        self.delete_file(
+            repo_name,
+            "LICENSE",
+            "docs: rename LICENSE to LICENSE.md [skip ci]",
+            branch,
+        )
 
-        # Get current SHA of LICENSE file
+    # --- Multi-file campaign planning ----------------------------------------
+
+    def build_render_vars(
+        self, repo_name: str, entry: Dict, extra_vars: Optional[Dict] = None
+    ) -> Dict:
+        """Build the Jinja2 vars for one repo's replacements.
+
+        `extra_vars` carries the campaign's own variables, which belong to the
+        campaign data rather than to this tool's settings.
+        """
+        benchmark = entry.get("benchmark", "")
+        return {
+            **self.base_vars,
+            **(extra_vars or {}),
+            "repo": repo_name,
+            "benchmark": benchmark,
+            # Regex-escaped form, for applied_pattern checks that need to look
+            # for the rendered designation without it being read as a pattern.
+            "benchmark_re": re.escape(benchmark),
+            "benchmark_date": entry.get("benchmark_date", ""),
+            "baseline_url": entry.get("baseline_url", ""),
+        }
+
+    def plan_file_changes(
+        self,
+        repo_name: str,
+        entry: Dict,
+        contents: Dict[str, Optional[str]],
+        license_template: str = "plain",
+        notice_content: Optional[str] = None,
+        readme_rule_sets: Optional[Dict[str, List[PatchRule]]] = None,
+        inspec_rules: Optional[List[PatchRule]] = None,
+        extra_vars: Optional[Dict] = None,
+    ) -> Dict:
+        """Work out what would change in one repo, without touching the network.
+
+        `contents` maps a managed file type ("license", "notice", "readme",
+        "inspec") to its current text, or None when the file is absent. Keeping
+        this a pure function means the whole fleet can be previewed against
+        cached content before anything is pushed.
+
+        `license_template` names a durable LICENSE category; `notice_content`
+        is already-rendered NOTICE text, because a campaign's NOTICE template
+        lives with the campaign rather than in templates/. Both, plus the rule
+        sets, are arguments rather than hardcoded, so this plans any campaign.
+
+        Returns a dict of file type -> {action, new_content, outcome, problems}.
+        """
+        want = entry.get("files", [])
+        render_vars = self.build_render_vars(repo_name, entry, extra_vars)
+        readme_rule_sets = readme_rule_sets if readme_rule_sets is not None else {}
+        inspec_rules = inspec_rules if inspec_rules is not None else []
+        plan: Dict[str, Dict] = {}
+
+        def record(kind, action, new_content=None, outcome=None, problems=None):
+            plan[kind] = {
+                "action": action,
+                "new_content": new_content,
+                "outcome": outcome,
+                "problems": problems or [],
+            }
+
+        # LICENSE and NOTICE: whole-file renders from the named templates.
+        for kind, template in (
+            ("license", self.templates.get(license_template)),
+            ("notice", notice_content),
+        ):
+            if kind not in want:
+                continue
+            current = contents.get(kind)
+            if current is None:
+                record(kind, "create", template)
+            elif current.strip() == (template or "").strip():
+                record(kind, "unchanged", template)
+            else:
+                record(kind, "update", template)
+
+        # README: in-place, per-family anchored edits.
+        if "readme" in want:
+            family = entry.get("family")
+            current = contents.get("readme")
+            if current is None:
+                record("readme", "missing_file", problems=["README not found"])
+            elif not family:
+                record("readme", "skip", problems=["no family assigned (nothing to patch)"])
+            elif family not in readme_rule_sets:
+                record("readme", "error", problems=[f"unknown family {family!r}"])
+            else:
+                outcome = apply_patch_rules(current, readme_rule_sets[family], render_vars)
+                record(
+                    "readme",
+                    "update" if outcome.changed else "unchanged",
+                    outcome.content,
+                    outcome,
+                    [f"anchor not found: {n}" for n in outcome.missing],
+                )
+
+        # inspec.yml: replace only the summary scalar.
+        if "inspec" in want:
+            current = contents.get("inspec")
+            if current is None:
+                record("inspec", "missing_file", problems=["inspec.yml not found"])
+            else:
+                outcome = apply_patch_rules(current, inspec_rules, render_vars)
+                record(
+                    "inspec",
+                    "update" if outcome.changed else "unchanged",
+                    outcome.content,
+                    outcome,
+                    [f"anchor not found: {n}" for n in outcome.missing],
+                )
+
+        return plan
+
+    def campaign_plan_kwargs(self, campaign: Dict) -> Dict:
+        """Render a campaign's own templates and return plan_file_changes kwargs.
+
+        Campaign templates load under a "campaign/" prefix so that a campaign
+        file may share a name with a durable one, and can `extend` it: a
+        campaign's notice.j2 extends templates/notice.j2. Without the prefix
+        both names resolve to the campaign file and the extend recurses until
+        the stack runs out.
+        """
+        name = campaign["name"]
+        if name not in self.notice_templates:
+            env = Environment(
+                loader=ChoiceLoader(
+                    [
+                        FileSystemLoader(str(TEMPLATES_DIR)),
+                        PrefixLoader({"campaign": FileSystemLoader(str(campaign["dir"]))}),
+                    ]
+                ),
+                autoescape=select_autoescape(),
+                trim_blocks=True,
+                lstrip_blocks=True,
+                keep_trailing_newline=True,
+            )
+            self.notice_templates[name] = env.get_template(
+                f"campaign/{campaign['notice_template']}"
+            ).render(**{**self.notice_vars, **campaign.get("vars", {})})
+
+        return {
+            "license_template": campaign["license_template"],
+            "notice_content": self.notice_templates[name],
+            "readme_rule_sets": campaign["readme_rule_sets"],
+            "inspec_rules": campaign["inspec_rules"],
+            "extra_vars": campaign.get("vars", {}),
+        }
+
+    def fetch_contents(self, repo_name: str, entry: Dict) -> Dict[str, Optional[str]]:
+        """Read the current text of every managed file this repo needs."""
+        variant_map = {
+            "license": LICENSE_VARIANTS,
+            "notice": NOTICE_VARIANTS,
+            "readme": README_VARIANTS,
+            "inspec": INSPEC_VARIANTS,
+        }
+        contents: Dict[str, Optional[str]] = {}
+        self.managed_paths: Dict[str, Tuple[Optional[str], Optional[str]]] = getattr(
+            self, "managed_paths", {}
+        )
+        for kind in entry.get("files", []):
+            path, sha = self.check_file(repo_name, variant_map[kind])
+            self.managed_paths[f"{repo_name}:{kind}"] = (path, sha)
+            contents[kind] = self.get_file_content(repo_name, path) if path else None
+        return contents
+
+    # --- Applying a planned change -------------------------------------------
+
+    # Files normalized to a canonical name when an older variant is found.
+    # READMEs and inspec.yml keep whatever name they already have.
+    CANONICAL_NAMES = {"license": "LICENSE.md", "notice": "NOTICE.md"}
+
+    def get_branch_sha(self, repo_name: str, branch: str) -> Optional[str]:
+        """Return the head commit SHA of a branch, or None if it is absent."""
         result = subprocess.run(
             [
                 "gh",
                 "api",
-                f"repos/{self.organization}/{repo_name}/contents/LICENSE",
+                f"repos/{self.organization}/{repo_name}/git/ref/heads/{branch}",
                 "--jq",
-                ".sha",
+                ".object.sha",
             ],
             capture_output=True,
             text=True,
         )
         if result.returncode != 0:
-            return  # File doesn't exist
+            return None
+        return result.stdout.strip().strip('"') or None
 
-        sha = result.stdout.strip().strip('"')
-        subprocess.run(
+    def create_branch(self, repo_name: str, branch: str, base_branch: str) -> bool:
+        """Create `branch` at the head of `base_branch`. True if it now exists."""
+        if self.get_branch_sha(repo_name, branch):
+            return True  # Already there; reuse it so a retry is not a failure.
+
+        base_sha = self.get_branch_sha(repo_name, base_branch)
+        if not base_sha:
+            console.print(f"  [red]❌ Base branch {base_branch!r} not found[/red]")
+            return False
+
+        if self.dry_run:
+            if not self.quiet_mode:
+                console.print(
+                    f"  [yellow][DRY RUN] Would create branch {branch} "
+                    f"from {base_branch}@{base_sha[:7]}[/yellow]"
+                )
+            return True
+
+        result = subprocess.run(
             [
                 "gh",
                 "api",
-                f"repos/{self.organization}/{repo_name}/contents/LICENSE",
+                f"repos/{self.organization}/{repo_name}/git/refs",
                 "-X",
-                "DELETE",
-                "-F",
-                "message=docs: rename LICENSE to LICENSE.md [skip ci]",
-                "-F",
-                f"sha={sha}",
-                "-F",
-                f"branch={branch}",
+                "POST",
+                "-f",
+                f"ref=refs/heads/{branch}",
+                "-f",
+                f"sha={base_sha}",
             ],
             capture_output=True,
+            text=True,
         )
+        if result.returncode != 0:
+            console.print(f"  [red]❌ Could not create branch {branch}: {result.stderr}[/red]")
+            return False
+        return True
+
+    def open_pull_request(
+        self, repo_name: str, head: str, base: str, title: str, body: str
+    ) -> Optional[str]:
+        """Open a PR and return its URL. Returns the existing URL if one is open."""
+        existing = subprocess.run(
+            [
+                "gh",
+                "pr",
+                "list",
+                "--repo",
+                f"{self.organization}/{repo_name}",
+                "--head",
+                head,
+                "--state",
+                "open",
+                "--json",
+                "url",
+                "--jq",
+                ".[0].url // empty",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if existing.returncode == 0 and existing.stdout.strip():
+            return existing.stdout.strip()
+
+        if self.dry_run:
+            if not self.quiet_mode:
+                console.print(f"  [yellow][DRY RUN] Would open PR {head} -> {base}[/yellow]")
+            return None
+
+        result = subprocess.run(
+            [
+                "gh",
+                "pr",
+                "create",
+                "--repo",
+                f"{self.organization}/{repo_name}",
+                "--base",
+                base,
+                "--head",
+                head,
+                "--title",
+                title,
+                "--body",
+                body,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0:
+            console.print(f"  [red]❌ Could not open PR: {result.stderr}[/red]")
+            return None
+        return result.stdout.strip().splitlines()[-1] if result.stdout.strip() else None
+
+    def apply_file_changes(
+        self,
+        repo_name: str,
+        entry: Dict,
+        plan: Dict,
+        campaign: Dict,
+        branch: Optional[str] = None,
+        base_branch: Optional[str] = None,
+        open_pr: bool = True,
+        force: bool = False,
+    ) -> Dict:
+        """Commit a plan to a new branch and open a PR. Never writes to the base.
+
+        Refuses up front, before any write, when:
+          - the plan reports a problem (a missing anchor means the file is not
+            the shape the rules expect, so the edit cannot be trusted);
+          - the repo's benchmark designation is still flagged needs_review;
+          - the target branch is the repo's default branch.
+        `force` overrides the first two. Nothing overrides the third.
+        """
+        result: Dict = {
+            "repo": repo_name,
+            "branch": None,
+            "commits": [],
+            "pr": None,
+            "status": "pending",
+            "refused": [],
+        }
+
+        problems = [p for info in plan.values() for p in info["problems"]]
+        if problems and not force:
+            result["status"] = "refused"
+            result["refused"] = problems
+            return result
+
+        if entry.get("needs_review") and not force:
+            result["status"] = "refused"
+            result["refused"] = ["benchmark designation is flagged needs_review"]
+            return result
+
+        metadata = self.get_repo_metadata(repo_name)
+        base = base_branch or metadata["default_branch"]
+        target = branch or campaign["branch"]
+
+        if target == base:
+            result["status"] = "refused"
+            result["refused"] = [
+                f"refusing to commit directly to the base branch {base!r}; "
+                "this campaign always goes through a branch and PR"
+            ]
+            return result
+
+        writable = {
+            kind: info for kind, info in plan.items() if info["action"] in ("create", "update")
+        }
+        if not writable:
+            result["status"] = "unchanged"
+            return result
+
+        if not self.create_branch(repo_name, target, base):
+            result["status"] = "failed"
+            return result
+        result["branch"] = target
+
+        messages = campaign["commit_messages"]
+        for kind in ("license", "notice", "readme", "inspec"):
+            info = writable.get(kind)
+            if not info:
+                continue
+
+            found_path, sha = self.managed_paths.get(f"{repo_name}:{kind}", (None, None))
+            canonical = self.CANONICAL_NAMES.get(kind)
+            # Writing to the canonical name means the old variant is a
+            # different path, so there is no blob sha to supply and the old
+            # file has to be removed afterwards.
+            if canonical and found_path and found_path != canonical:
+                write_path, write_sha, stale = canonical, None, found_path
+            else:
+                write_path, write_sha, stale = (found_path or canonical), sha, None
+
+            ok = self.put_file(
+                repo_name,
+                write_path,
+                info["new_content"],
+                f"{messages[kind]} [skip ci]",
+                target,
+                sha=write_sha,
+            )
+            if not ok:
+                result["status"] = "failed"
+                return result
+            result["commits"].append(write_path)
+
+            if stale:
+                self.delete_file(
+                    repo_name,
+                    stale,
+                    f"docs: rename {stale} to {write_path} [skip ci]",
+                    target,
+                )
+                result["commits"].append(f"-{stale}")
+
+        if open_pr:
+            result["pr"] = self.open_pull_request(
+                repo_name,
+                target,
+                base,
+                campaign["pr_title"],
+                campaign["pr_body"],
+            )
+
+        result["status"] = "dry_run" if self.dry_run else "success"
+        return result
 
     def verify_license(self, repo_name: str) -> bool:
         """Verify repo has any LICENSE file variant."""
@@ -592,8 +1352,11 @@ class RepoMinder:
             # Get repo metadata (fork, archived, branch)
             metadata = self.get_repo_metadata(repo_name)
 
-            # Skip forks - don't modify their licenses
-            if metadata["fork"]:
+            # Skip forks by default -- their text is usually upstream-owned.
+            # Honours the skip_forks setting rather than hard-skipping, because
+            # some forks (e.g. the cms-ars-5.0-* overlays, forked from an org
+            # the team was working for at the time) are ours to maintain.
+            if metadata["fork"] and self.skip_forks:
                 result["status"] = "skipped"
                 result["action"] = "fork"
                 self.stats["forks"] += 1
@@ -1223,6 +1986,208 @@ class RepoMinder:
                 console.print(f"[yellow]{warning}[/yellow]")
 
 
+def run_campaign(
+    campaign_name: str,
+    repo: Optional[str],
+    all_repos: bool,
+    dry_run: bool,
+    show_diff: bool,
+    org: Optional[str],
+    branch: Optional[str],
+    base: Optional[str],
+    open_pr: bool,
+    override_refusals: bool,
+    skip_confirm: bool,
+) -> int:
+    """Plan, show, confirm and optionally apply a campaign. Returns an exit code.
+
+    Planning and applying run through the same code path, so what is reviewed
+    is exactly what would be written.
+    """
+    import difflib
+
+    try:
+        campaign = resolve_campaign(campaign_name, Path(settings.campaigns_dir))
+    except ValueError as exc:
+        console.print(f"[red]❌ {exc}[/red]")
+        return 1
+
+    if not (repo or all_repos):
+        console.print("[red]❌ --campaign needs either --repo <name> or --all[/red]")
+        return 1
+
+    table = (
+        campaign["repo_table"]
+        if campaign.get("table") is None
+        else load_repo_table(campaign["table"])
+    )
+    entries = table["repos"]
+
+    if repo:
+        if repo not in entries:
+            console.print(f"[red]❌ {repo!r} is not in this campaign's repo table.[/red]")
+            reason = table.get("excluded", {}).get(repo)
+            if reason:
+                console.print(f"[yellow]It is explicitly excluded: {reason}[/yellow]")
+            return 1
+        entries = {repo: entries[repo]}
+
+    minder = RepoMinder(dry_run=dry_run, organization=org, skip_forks=False)
+    kwargs = minder.campaign_plan_kwargs(campaign)
+
+    mode = "[cyan]DRY RUN[/cyan]" if dry_run else "[red bold]LIVE[/red bold]"
+    console.print(f"\nCampaign [bold]{campaign['name']}[/bold] — {mode}\n")
+    console.print(f"[dim]  data: {campaign['dir']}[/dim]\n")
+
+    # --- Plan every repo first, so nothing is written before everything is
+    # --- known and the user has seen the whole picture.
+    plans: Dict[str, Dict] = {}
+    contents_by_repo: Dict[str, Dict] = {}
+    problems: List[str] = []
+
+    for name, entry in entries.items():
+        try:
+            contents = minder.fetch_contents(name, entry)
+        except ValueError as exc:
+            problems.append(f"{name}: {exc}")
+            continue
+        contents_by_repo[name] = contents
+        plans[name] = minder.plan_file_changes(name, entry, contents, **kwargs)
+
+    summary = Table(show_header=True, header_style="bold")
+    summary.add_column("Repo", overflow="fold")
+    for col in ("LICENSE", "NOTICE", "README", "inspec.yml"):
+        summary.add_column(col)
+    summary.add_column("Review", justify="center")
+
+    colours = {"create": "green", "update": "yellow", "unchanged": "dim", "skip": "dim"}
+    for name, plan in plans.items():
+        cells = []
+        for kind in ("license", "notice", "readme", "inspec"):
+            info = plan.get(kind)
+            if not info:
+                cells.append("[dim]n/a[/dim]")
+                continue
+            action = info["action"]
+            cells.append(f"[{colours.get(action, 'red')}]{action}[/{colours.get(action, 'red')}]")
+            problems.extend(f"{name} [{kind}] {p}" for p in info["problems"])
+        flag = "[red]YES[/red]" if entries[name].get("needs_review") else ""
+        summary.add_row(name, *cells, flag)
+
+    console.print(summary)
+
+    if show_diff:
+        for name, plan in plans.items():
+            for kind in ("license", "notice", "readme", "inspec"):
+                info = plan.get(kind)
+                if not info or not info["new_content"]:
+                    continue
+                before = contents_by_repo[name].get(kind) or ""
+                if before == info["new_content"]:
+                    continue
+                console.print(f"\n[bold]{name} :: {kind}[/bold]")
+                for line in difflib.unified_diff(
+                    before.splitlines(), info["new_content"].splitlines(), lineterm="", n=2
+                ):
+                    style = (
+                        "green"
+                        if line.startswith("+")
+                        else "red" if line.startswith("-") else "dim"
+                    )
+                    # File content is data, never Rich markup: without
+                    # markup=False a Markdown link like [here](url) is parsed
+                    # as a style tag and vanishes from the diff.
+                    console.print(line, style=style, markup=False, highlight=False, soft_wrap=True)
+
+    if problems:
+        console.print("\n[yellow bold]Needs attention[/yellow bold]")
+        for problem in problems:
+            console.print(f"[yellow]  {problem}[/yellow]")
+
+    review = [n for n in plans if entries[n].get("needs_review")]
+    if review:
+        console.print(
+            f"\n[red bold]{len(review)} repo(s) flagged needs_review -- these will be "
+            f"refused.[/red bold]\n[dim]The designation below is what would be written "
+            f"into the README, NOTICE and inspec.yml. It is inferred, not confirmed "
+            f"against an authoritative source. Confirm it and set needs_review to false "
+            f"in the campaign's repo table, or pass --override-refusals to proceed "
+            f"anyway.[/dim]"
+        )
+        for name in review:
+            entry = entries[name]
+            console.print(f"\n  [bold]{name}[/bold]")
+            console.print(f"    would write: [yellow]{entry.get('benchmark', '')}[/yellow]")
+            if entry.get("benchmark_date"):
+                console.print(f"    dated:       {entry['benchmark_date']}")
+            if entry.get("notes"):
+                console.print(f"    why unsure:  [dim]{entry['notes']}[/dim]")
+
+    writable = {
+        name: plan
+        for name, plan in plans.items()
+        if any(i["action"] in ("create", "update") for i in plan.values())
+    }
+
+    if dry_run:
+        console.print(
+            f"\n[cyan]Dry run — nothing was written.[/cyan] "
+            f"{len(writable)} repo(s) would change."
+        )
+        return 0
+
+    if not writable:
+        console.print("\n[dim]Nothing to change.[/dim]")
+        return 0
+
+    # --- Confirm before the first write.
+    console.print(
+        f"\n[red bold]About to modify {len(writable)} repo(s) on GitHub.[/red bold]\n"
+        f"  branch:  {branch or campaign['branch']}\n"
+        f"  commits: one per changed file\n"
+        f"  PR:      {'yes' if open_pr else 'no'}\n"
+        f"  repos:   {', '.join(writable)}"
+    )
+    if not skip_confirm:
+        if not sys.stdin.isatty():
+            console.print(
+                "\n[red]❌ Refusing to write without confirmation in a "
+                "non-interactive session.[/red]\n"
+                "Re-run with --dry-run to preview, or --force to skip the prompt."
+            )
+            return 1
+        if not typer.confirm("\nProceed?"):
+            console.print("[yellow]Aborted. Nothing was written.[/yellow]")
+            return 1
+
+    exit_code = 0
+    for name, plan in writable.items():
+        console.print(f"\n[bold]{name}[/bold]")
+        result = minder.apply_file_changes(
+            name,
+            entries[name],
+            plan,
+            campaign,
+            branch=branch,
+            base_branch=base,
+            open_pr=open_pr,
+            force=override_refusals,
+        )
+        status = result["status"]
+        tone = {"success": "green", "unchanged": "dim", "refused": "yellow"}.get(status, "red")
+        console.print(f"  status: [{tone}]{status}[/{tone}]")
+        for reason in result.get("refused", []):
+            console.print(f"  [yellow]refused: {reason}[/yellow]")
+        if result.get("commits"):
+            console.print(f"  commits: {', '.join(result['commits'])}")
+        if result.get("pr"):
+            console.print(f"  PR: {result['pr']}")
+        if status not in ("success", "unchanged"):
+            exit_code = 1
+
+    return exit_code
+
+
 @app.command()
 def standardize(
     org: Annotated[
@@ -1263,13 +2228,65 @@ def standardize(
             help="Include AI-assisted development disclosure (default: enabled)",
         ),
     ] = True,
+    campaign: Annotated[
+        Optional[str],
+        typer.Option(
+            "--campaign",
+            help="Run a multi-file campaign (LICENSE+NOTICE+README+inspec.yml) "
+            "instead of LICENSE-only standardization",
+        ),
+    ] = None,
+    all_repos: Annotated[
+        bool, typer.Option("--all", help="With --campaign: every repo in the campaign table")
+    ] = False,
+    diff: Annotated[
+        bool, typer.Option("--diff", help="With --campaign: unified diff of every planned change")
+    ] = False,
+    branch: Annotated[
+        Optional[str], typer.Option("--branch", help="With --campaign: branch name to create")
+    ] = None,
+    base: Annotated[
+        Optional[str],
+        typer.Option("--base", help="With --campaign: base branch (default: repo default)"),
+    ] = None,
+    no_pr: Annotated[
+        bool, typer.Option("--no-pr", help="With --campaign: commit to the branch but open no PR")
+    ] = False,
+    override_refusals: Annotated[
+        bool,
+        typer.Option(
+            "--override-refusals",
+            help="With --campaign: proceed despite a missing patch anchor or an "
+            "unconfirmed benchmark designation. Does NOT allow writing to a "
+            "default branch.",
+        ),
+    ] = False,
 ):
-    """Standardize LICENSE files in MITRE SAF repositories."""
+    """Standardize LICENSE files, or run a multi-file campaign with --campaign."""
     # Set NO_COLOR if requested
     if no_color:
         import os
 
         os.environ["NO_COLOR"] = "1"
+
+    # A campaign is a different job from LICENSE-only standardization, so it
+    # dispatches before the LICENSE target validation below.
+    if campaign:
+        raise typer.Exit(
+            run_campaign(
+                campaign_name=campaign,
+                repo=repo,
+                all_repos=all_repos,
+                dry_run=dry_run,
+                show_diff=diff,
+                org=org,
+                branch=branch,
+                base=base,
+                open_pr=not no_pr,
+                override_refusals=override_refusals,
+                skip_confirm=force,
+            )
+        )
 
     # Layer 1: Command Validation - Must specify target
     if not (repo or pattern or repo_filter or verify_only or interactive):
